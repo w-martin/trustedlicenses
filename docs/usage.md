@@ -90,6 +90,9 @@ keys are optional:
   for you ([Free-text correction](how-it-works.md#free-text-correction-opt-in)).
 - `use-case` is `"internal"`, `"open-source"` or `"product"`, as answered in the guided setup.
   It appears in the [report](#a-report-for-review) and never affects pass/fail.
+- `setup-version` is the trustedlicenses release whose guided setup last wrote the policy, so
+  a later release can offer just the questions it has added since
+  ([Questions added since](#questions-added-since)). Setup writes it; there's no need to edit it.
 
 ### Categories
 
@@ -324,6 +327,31 @@ policy says now, so pressing Enter throughout changes nothing:
 It rewrites the policy where it lives, leaving the rest of the file as it was, then runs a
 check. Like the first setup, it needs a terminal and refuses under `--quiet`.
 
+### Questions added since
+
+When a release adds setup questions, a check in a terminal offers a policy set up before
+them just those questions. A policy without `setup-version` counts as set up before all of
+them:
+
+```text
+Guided setup has asked more since pyproject.toml was set up:
+  - what you're building, which tailors the Copyleft guidance
+  - pinning a category to the licenses it allows in your environment today
+Answer these now? The rest of the policy stays as it is [Y/n]:
+```
+
+A question is offered only when it has something to ask in this project: no pinning offer
+when no allowed category has a license in use, and no use-case question when `use-case` is
+already set. Their defaults are a new setup's (Copyleft Limited pinned, for example), since
+the policy has never answered them. Everything else (categories, comments, and the
+package-by-package decisions) is kept without being asked about. The policy is rewritten
+with the new `setup-version` only once you confirm, and the check then runs against it.
+
+Answer `n` and the same offer isn't repeated on that machine until a release adds more
+questions. The decline is recorded in the cache directory (`TRUSTEDLICENSES_CACHE_DIR`), not
+the policy, so each teammate is asked once; under `--no-cache` it isn't recorded. `trustedlicenses setup` asks everything again at
+any time. The offer never appears under `--quiet`, without a terminal, or when `CI` is set.
+
 ## Auditing a lock file
 
 A lock file can be audited without installing anything. One beside `pyproject.toml` is
@@ -431,7 +459,7 @@ isolated environment most hooks use. Add `trustedlicenses` as a dev dependency, 
 
 ```yaml
 - repo: https://github.com/w-martin/trustedlicenses
-  rev: v0.6.0
+  rev: v0.7.0
   hooks:
     - id: trustedlicenses
 ```
@@ -458,10 +486,10 @@ installing your project's dependencies:
   run: pip install -r requirements.txt   # or uv sync, poetry install, ...
 
 - name: Check dependency licenses
-  uses: w-martin/trustedlicenses@v0.6.0
+  uses: w-martin/trustedlicenses@v0.7.0
 ```
 
-It takes two optional inputs: `version`, an exact release such as `0.6.0` (default latest),
+It takes two optional inputs: `version`, an exact release such as `0.7.0` (default latest),
 and `args`, default `--quiet --installed`; pass `--quiet` alone to audit a lock file instead.
 It installs with `uv pip install` when `uv` is on `PATH`, otherwise `pip install`.
 

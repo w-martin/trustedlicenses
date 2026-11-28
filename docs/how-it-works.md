@@ -152,8 +152,10 @@ Results are cached per index under your platform's cache directory
 `~/.cache/trustedlicenses` on Linux, `%LOCALAPPDATA%\trustedlicenses` on Windows), or
 `TRUSTEDLICENSES_CACHE_DIR`. A pinned release's metadata never changes, so nothing expires
 and a repeat run needs no network. A failed lookup leaves nothing behind. Text-matching
-results are cached too, so unchanged license files aren't scanned again. `--no-cache` keeps
-nothing from a run, and `--offline` reads only from the cache.
+results are cached too, so unchanged license files aren't scanned again. The same directory
+records which [newer setup questions](usage.md#questions-added-since) you've declined, so they
+aren't offered again. `--no-cache` keeps nothing from a run, and `--offline` reads only from
+the cache.
 
 ## It fails closed
 

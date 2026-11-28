@@ -26,6 +26,7 @@ mod args;
 mod audit;
 mod check;
 mod context;
+mod declined;
 mod gather;
 mod pin;
 mod prompt;
@@ -39,7 +40,7 @@ mod tests;
 pub use context::{Capture, Color, Context, Style, Terminal};
 pub use prompt::{LineSource, PromptError, Prompter, PROMPT_TIMEOUT};
 pub use resolve::{PipResolver, Resolver};
-pub use wizard::{InteractiveWizard, NoWizard, Services, Wizard};
+pub use wizard::{InteractiveWizard, NoWizard, Services, SetupQuestion, Upgrade, Wizard};
 
 use args::{Cli, Command};
 use clap::Parser;

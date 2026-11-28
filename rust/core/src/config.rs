@@ -22,6 +22,21 @@ pub const CONFIG_SECTION: [&str; 2] = ["tool", "trustedlicenses"];
 pub const STANDALONE_FILENAME: &str = "trustedlicenses.toml";
 pub const DOCS_URL: &str = "https://trustedlicenses.readthedocs.io/en/latest/usage/";
 
+/// Recorded as `setup-version` whenever guided setup writes a policy, so a later release can
+/// tell which of its setup questions that policy was never asked.
+pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `major.minor.patch` as numbers, for ordering releases; `None` for anything else.
+#[must_use]
+pub fn release(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version
+        .trim()
+        .split('.')
+        .map(|part| part.parse::<u64>().ok());
+    let parsed = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(parsed)
+}
+
 /// What the project is for, as answered in the setup wizard. Informational: it never
 /// changes pass/fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -396,7 +411,25 @@ fn build_policy(
         verified_packages: verified_packages(section, section_source)?,
         verified_statements: verified_statements(section, section_source)?,
         use_case: use_case(section, section_source)?,
+        setup_version: setup_version(section, section_source)?,
     })
+}
+
+fn setup_version(section: &toml::Table, source: &Path) -> Result<Option<String>, ConfigError> {
+    let Some(raw) = section.get("setup-version") else {
+        return Ok(None);
+    };
+    raw.as_str()
+        .filter(|version| release(version).is_some())
+        .map(|version| Some(version.trim().to_owned()))
+        .ok_or_else(|| {
+            invalid(format!(
+                "{}: setup-version must be a release such as \"{SETUP_VERSION}\", not {}. Guided \
+                 setup writes it; delete the line and run `trustedlicenses setup` to write it again.",
+                source.display(),
+                display_value(raw)
+            ))
+        })
 }
 
 /// `trusted-indexes`: index URLs whose packages pass with no identifiable license.
@@ -671,6 +704,7 @@ pub fn write_policy(
             trusted_indexes: &[],
             ignored_packages,
             use_case,
+            setup_version: None,
         },
         standalone,
     )
@@ -687,6 +721,8 @@ pub struct NewPolicy<'a> {
     pub trusted_indexes: &'a [String],
     pub ignored_packages: &'a [String],
     pub use_case: Option<UseCase>,
+    /// Written as `setup-version`; `None` leaves any existing one as it is.
+    pub setup_version: Option<&'a str>,
 }
 
 impl NewPolicy<'_> {
@@ -725,6 +761,9 @@ impl NewPolicy<'_> {
                 "trusted-indexes",
                 Item::Value(string_array(self.trusted_indexes).into()),
             ));
+        }
+        if let Some(version) = self.setup_version {
+            keys.push(("setup-version", Item::Value(version.into())));
         }
         keys
     }
@@ -2721,6 +2760,7 @@ mod tests {
                 trusted_indexes: &[],
                 ignored_packages: &[],
                 use_case: Some(UseCase::Product),
+                setup_version: Some(SETUP_VERSION),
             },
             false,
         )
@@ -2729,6 +2769,7 @@ mod tests {
         assert!(policy.allowed_categories.is_empty());
         assert_eq!(policy.allowed_licenses, licenses);
         assert_eq!(policy.pinned_categories, set(&["Permissive"]));
+        assert_eq!(policy.setup_version.as_deref(), Some(SETUP_VERSION));
     }
 
     #[test]
@@ -2746,6 +2787,7 @@ mod tests {
                 trusted_indexes: &[],
                 ignored_packages: &[],
                 use_case: None,
+                setup_version: None,
             },
             false,
         )
@@ -2962,6 +3004,7 @@ mod tests {
             trusted_indexes: &strings(&["https://nexus.example.com/simple"]),
             ignored_packages: &[],
             use_case: Some(UseCase::Product),
+            setup_version: None,
         };
         rewrite_policy(&path, &new, true).expect("rewrite");
         let written = fs::read_to_string(&path).expect("read");
@@ -3019,6 +3062,7 @@ mod tests {
             trusted_indexes: &strings(&["https://nexus.example.com/simple"]),
             ignored_packages: &[],
             use_case: Some(UseCase::Internal),
+            setup_version: None,
         };
         rewrite_policy(&path, &unchanged, true).expect("rewrite");
         assert_eq!(fs::read_to_string(&path).expect("read"), body);
@@ -3069,5 +3113,61 @@ mod tests {
         assert!(fs::read_to_string(&single)
             .expect("read")
             .contains("allowed-categories = [\"Permissive\"]\n"));
+    }
+
+    #[test]
+    fn setup_version_is_a_release_and_a_rewrite_replaces_it_or_leaves_it() {
+        assert_eq!(release("0.6.0"), Some((0, 6, 0)));
+        assert_eq!(release("1.10.2"), Some((1, 10, 2)));
+        for bad in ["", "0.6", "0.6.0.1", "0.6.x", "v0.6.0"] {
+            assert_eq!(release(bad), None, "{bad}");
+        }
+        assert!(release(SETUP_VERSION).is_some());
+
+        let error = load_err(
+            "[tool.trustedlicenses]\nallowed-categories = [\"Permissive\"]\nsetup-version = 6\n",
+        );
+        assert!(
+            error.message().contains("setup-version must be a release"),
+            "{}",
+            error.message()
+        );
+
+        let tmp = tempdir().expect("tempdir");
+        let body = "[tool.trustedlicenses]\nallowed-categories = [\"Permissive\"]\n\
+                    setup-version = \"0.5.0\" # first set up\nignored-packages = [\"x\"]\n";
+        let path = pyproject(&tmp, body);
+        assert_eq!(
+            load_policy(&path).expect("policy").setup_version.as_deref(),
+            Some("0.5.0")
+        );
+        let same = NewPolicy {
+            allowed_categories: &strings(&["Permissive"]),
+            pinned_categories: &[],
+            pinned_licenses: &BTreeSet::new(),
+            allow_unlicensed: false,
+            trusted_indexes: &[],
+            ignored_packages: &[],
+            use_case: None,
+            setup_version: None,
+        };
+        rewrite_policy(&path, &same, true).expect("rewrite");
+        assert_eq!(fs::read_to_string(&path).expect("read"), body);
+
+        rewrite_policy(
+            &path,
+            &NewPolicy {
+                setup_version: Some("0.7.0"),
+                ..same
+            },
+            true,
+        )
+        .expect("rewrite");
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(
+            written.contains("setup-version = \"0.7.0\" # first set up\n"),
+            "{written}"
+        );
+        assert!(written.contains("ignored-packages = [\"x\"]"), "{written}");
     }
 }

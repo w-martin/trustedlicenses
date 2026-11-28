@@ -68,6 +68,9 @@ pub struct Policy {
     pub verified_statements: HashMap<String, String>,
     /// What the project is for; informational only.
     pub use_case: Option<crate::config::UseCase>,
+    /// The release whose guided setup last wrote the policy; `None` for one written before
+    /// releases recorded it, or by hand.
+    pub setup_version: Option<String>,
 }
 
 /// The outcome of evaluating a [`Policy`].

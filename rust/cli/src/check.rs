@@ -1,10 +1,10 @@
 use crate::args::Cli;
 use crate::context::{Color, Context, Style};
 use crate::gather::{gather, project_dir, select_package_set};
-use crate::wizard::Services;
+use crate::wizard::{missed_questions, Services, Upgrade};
 use std::collections::BTreeSet;
 use std::io::Write;
-use trustedlicenses_core::config::{load_policy, policy_source, ConfigError, DOCS_URL};
+use trustedlicenses_core::config::{load_policy, policy_source, release, ConfigError, DOCS_URL};
 use trustedlicenses_core::detection::{canonical_name, DistributionLicence};
 use trustedlicenses_core::policy::{
     evaluate, format_failure, format_remediation, reevaluate, Policy, PolicyResult,
@@ -122,6 +122,64 @@ fn load_or_configure(ctx: &mut Context, cli: &Cli) -> Result<Option<Policy>, Hal
     }
 }
 
+/// Offer the setup questions `loaded` was never asked, once per machine and never in CI.
+/// Returns the policy as rewritten, or `None` when it wasn't.
+fn offer_missed_questions(
+    ctx: &mut Context,
+    cli: &Cli,
+    loaded: &Policy,
+    detected: &[DistributionLicence],
+) -> Result<Option<Policy>, Halt> {
+    // A configured check is CI's steady state, where a runner that looks like a terminal
+    // would otherwise wait out the prompt on every run.
+    if !should_offer_wizard(ctx, cli.quiet) || ctx.env.contains_key("CI") {
+        return Ok(None);
+    }
+    let missed = missed_questions(loaded, detected);
+    let Some(newest) = missed
+        .iter()
+        .map(|question| question.since())
+        .max_by_key(|version| release(version))
+    else {
+        return Ok(None);
+    };
+    let pyproject = cli.pyproject.as_path();
+    let source = policy_source(pyproject);
+    let cache = ctx.cache_dir.clone();
+    if crate::declined::declined(cache.as_deref(), &source, newest) {
+        return Ok(None);
+    }
+    let outcome = ctx
+        .wizard
+        .upgrade(&mut ctx.term, pyproject, detected, loaded, &missed)
+        .map_err(|_| Halt::Aborted)?;
+    match outcome {
+        Upgrade::Written(_) => {
+            ctx.term.echo("");
+            load_policy(pyproject)
+                .map(Some)
+                .map_err(|error| Halt::Failed(error.message().to_owned()))
+        }
+        Upgrade::Declined => {
+            let keep = cache.as_deref().filter(|_| !cli.no_cache);
+            let until = if crate::declined::remember(keep, &source, newest) {
+                "Not offered again on this machine until a release asks more; "
+            } else {
+                ""
+            };
+            ctx.term.secho(
+                &format!("{until}`trustedlicenses setup` asks them any time.\n"),
+                Style::dim(),
+            );
+            Ok(None)
+        }
+        Upgrade::NotWritten => {
+            ctx.term.echo("");
+            Ok(None)
+        }
+    }
+}
+
 fn describe(detected: &DistributionLicence) -> String {
     let categories = if detected.categories.is_empty() {
         "none".to_owned()
@@ -219,7 +277,7 @@ pub fn check_environment(ctx: &mut Context, cli: &Cli) -> i32 {
         }
     };
 
-    let Some(mut policy) = policy.map(|policy| with_overrides(policy, cli)) else {
+    let Some(loaded) = policy else {
         ctx.term.secho(
             &format!(
                 "i {} has no policy configured yet -- showing detected licenses only.",
@@ -245,6 +303,7 @@ pub fn check_environment(ctx: &mut Context, cli: &Cli) -> i32 {
         return 0;
     };
 
+    let mut policy = with_overrides(loaded.clone(), cli);
     ctx.term.echo("Checking dependency licenses...");
     note_ignored_packages(ctx, &policy);
     // Detection is kept apart from evaluation so a wizard-driven policy change can be
@@ -257,6 +316,11 @@ pub fn check_environment(ctx: &mut Context, cli: &Cli) -> i32 {
             return 1;
         }
     };
+    match offer_missed_questions(ctx, cli, &loaded, &detected) {
+        Ok(Some(upgraded)) => policy = with_overrides(upgraded, cli),
+        Ok(None) => {}
+        Err(halt) => return halt.exit_code(ctx),
+    }
     let mut result = reevaluate(&detected, &policy);
     print_result(ctx, &result);
 

@@ -1436,3 +1436,203 @@ fn rerunning_setup_can_leave_an_unrecorded_use_case_unrecorded() {
     );
     assert_eq!(load_policy(&pyproject).expect("policy").use_case, None);
 }
+
+// ---------------------------------------------------------------------------------
+// Questions setup gained since a policy was set up.
+// ---------------------------------------------------------------------------------
+
+const SET_UP_BEFORE: &str =
+    "[project]\nname = 'x'\n\n[tool.trustedlicenses]\n# agreed with legal\n\
+    allowed-categories = [\"Permissive\", \"Copyleft Limited\"]\n\n\
+    [tool.trustedlicenses.accepted-licenses]\nchardet = [\"LGPL-2.1-or-later\"]\n";
+
+fn set_up_before_detections() -> Vec<DistributionLicence> {
+    vec![
+        licence("requests", &["MIT"], &["Permissive"]),
+        licence("certifi", &["MPL-2.0"], &["Copyleft Limited"]),
+        from_index(failure("acme-core"), NEXUS),
+    ]
+}
+
+fn missed(body: &str, detected: &[DistributionLicence]) -> Vec<SetupQuestion> {
+    let (_tmp, pyproject) = project(body);
+    missed_questions(&load_policy(&pyproject).expect("policy"), detected)
+}
+
+#[test]
+fn every_setup_question_dates_from_a_release_no_newer_than_this_one() {
+    for question in SetupQuestion::ALL {
+        assert!(
+            release(question.since()).is_some()
+                && release(question.since()) <= release(SETUP_VERSION),
+            "{question:?}"
+        );
+    }
+}
+
+#[test]
+fn a_policy_set_up_before_a_question_misses_it_only_where_it_would_ask_something() {
+    let detected = set_up_before_detections();
+    assert_eq!(
+        missed(SET_UP_BEFORE, &detected),
+        SetupQuestion::ALL.to_vec()
+    );
+
+    let stamped = |version: &str| {
+        SET_UP_BEFORE.replace(
+            "# agreed with legal\n",
+            &format!("setup-version = \"{version}\"\n"),
+        )
+    };
+    assert_eq!(
+        missed(&stamped("0.5.0"), &detected),
+        [SetupQuestion::Pins, SetupQuestion::Unlicensed]
+    );
+    assert!(missed(&stamped(SETUP_VERSION), &detected).is_empty());
+    assert!(missed(&stamped("99.0.0"), &detected).is_empty());
+
+    let with_use_case = SET_UP_BEFORE.replace("# agreed", "use-case = \"internal\"\n# agreed");
+    assert_eq!(
+        missed(&with_use_case, &detected),
+        [SetupQuestion::Pins, SetupQuestion::Unlicensed]
+    );
+
+    // Nothing pinnable, no package without a license: only the use case is left to ask.
+    assert_eq!(missed(SET_UP_BEFORE, &[]), [SetupQuestion::UseCase]);
+    let trusted = SET_UP_BEFORE.replace(
+        "# agreed",
+        &format!("trusted-indexes = [\"{NEXUS}\"]\n# agreed"),
+    );
+    assert_eq!(
+        missed(&trusted, &detected),
+        [SetupQuestion::UseCase, SetupQuestion::Pins]
+    );
+}
+
+fn upgrade(io: &mut Script, pyproject: &Path, detected: &[DistributionLicence]) -> Upgrade {
+    let prior = load_policy(pyproject).expect("policy");
+    let missed = missed_questions(&prior, detected);
+    wizard()
+        .upgrade(io, pyproject, detected, &prior, &missed)
+        .expect("no abort")
+}
+
+#[test]
+fn upgrading_asks_only_the_missed_questions_with_a_new_setups_defaults() {
+    let (_tmp, pyproject) = project(SET_UP_BEFORE);
+    let detected = set_up_before_detections();
+    let mut io = Script::choosing(&[], &["i"]);
+    assert_eq!(
+        upgrade(&mut io, &pyproject, &detected),
+        Upgrade::Written(pyproject.clone())
+    );
+    let text = io.text();
+    assert!(text.contains("Guided setup has asked more since"), "{text}");
+    assert!(text.contains("What are you building?"), "{text}");
+    assert!(text.contains("Pin Copyleft Limited?"), "{text}");
+    assert!(
+        text.contains("Trust packages with no license from"),
+        "{text}"
+    );
+    assert!(!text.contains("Allow Permissive licenses?"), "{text}");
+    assert!(!text.contains("Keep these?"), "{text}");
+
+    let written = fs::read_to_string(&pyproject).expect("read");
+    assert!(
+        written.contains("# agreed with legal\nallowed-categories = [\"Permissive\"]"),
+        "{written}"
+    );
+    assert!(
+        written.contains(&format!("setup-version = \"{SETUP_VERSION}\"")),
+        "{written}"
+    );
+    let after = load_policy(&pyproject).expect("policy");
+    assert_eq!(after.use_case, Some(UseCase::Internal));
+    assert_eq!(after.pinned_categories, set(&["Copyleft Limited"]));
+    assert_eq!(after.allowed_licenses, set(&["MPL-2.0"]));
+    assert_eq!(after.trusted_indexes, set(&[NEXUS]));
+    assert!(after.accepted_licenses.contains_key("chardet"));
+    assert!(missed_questions(&after, &detected).is_empty());
+}
+
+#[test]
+fn upgrading_keeps_what_it_doesnt_ask_about() {
+    let body = SET_UP_BEFORE.replace(
+        "# agreed",
+        &format!("trusted-indexes = [\"{NEXUS}\"]\nallow-unlicensed = true\n# agreed"),
+    );
+    let (_tmp, pyproject) = project(&body);
+    let detected = set_up_before_detections();
+    // Answer; use case "p"; pin neither Permissive nor Copyleft Limited.
+    let mut io = Script::choosing(&[true, false, false], &["p"]);
+    upgrade(&mut io, &pyproject, &detected);
+    assert!(
+        !io.text().contains("Trust packages with no license"),
+        "{}",
+        io.text()
+    );
+    let after = load_policy(&pyproject).expect("policy");
+    assert_eq!(after.use_case, Some(UseCase::Product));
+    assert!(after.pinned_categories.is_empty());
+    assert_eq!(
+        after.allowed_categories,
+        set(&["Permissive", "Copyleft Limited"])
+    );
+    assert_eq!(after.trusted_indexes, set(&[NEXUS]));
+    assert!(after.allow_unlicensed);
+}
+
+#[test]
+fn declining_or_ignoring_an_upgrade_writes_nothing() {
+    let (_tmp, pyproject) = project(SET_UP_BEFORE);
+    let detected = set_up_before_detections();
+    let mut io = Script::confirming(&[false]);
+    assert_eq!(upgrade(&mut io, &pyproject, &detected), Upgrade::Declined);
+    assert_eq!(fs::read_to_string(&pyproject).expect("read"), SET_UP_BEFORE);
+
+    let prior = load_policy(&pyproject).expect("policy");
+    let mut silent = NeverAnswers::default();
+    let outcome = wizard()
+        .upgrade(
+            &mut silent,
+            &pyproject,
+            &detected,
+            &prior,
+            &SetupQuestion::ALL,
+        )
+        .expect("no abort");
+    assert_eq!(outcome, Upgrade::Declined);
+    assert!(silent
+        .output
+        .join("\n")
+        .contains("Nothing has been written"));
+    assert_eq!(fs::read_to_string(&pyproject).expect("read"), SET_UP_BEFORE);
+
+    // Answer; pin Permissive? no; Copyleft Limited? yes; trust the index; don't rewrite.
+    let mut io = Script::choosing(&[true, false, true, true, false], &["i"]);
+    assert_eq!(upgrade(&mut io, &pyproject, &detected), Upgrade::NotWritten);
+    assert_eq!(fs::read_to_string(&pyproject).expect("read"), SET_UP_BEFORE);
+}
+
+#[test]
+fn setup_records_the_release_that_wrote_the_policy() {
+    let (_tmp, pyproject) = project(BARE);
+    let mut io = Script::setting_up("p", &[true, true, true, true, false, false, true]);
+    setup(&mut io, &pyproject, &[]);
+    assert_eq!(
+        load_policy(&pyproject)
+            .expect("policy")
+            .setup_version
+            .as_deref(),
+        Some(SETUP_VERSION)
+    );
+    let (_tmp, pyproject) = project(SET_UP_BEFORE);
+    rerun(&mut Script::choosing(&[], &["i"]), &pyproject, &[]);
+    assert_eq!(
+        load_policy(&pyproject)
+            .expect("policy")
+            .setup_version
+            .as_deref(),
+        Some(SETUP_VERSION)
+    );
+}

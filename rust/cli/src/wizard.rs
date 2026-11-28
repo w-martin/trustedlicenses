@@ -18,8 +18,8 @@ use crate::prompt::{timeout_notice, PromptError, Prompter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use trustedlicenses_core::config::{
-    add_to_policy, policy_source, rewrite_policy, write_new_policy, CorrectionTrust, NewPolicy,
-    PolicyAdditions, UseCase,
+    add_to_policy, policy_source, release, rewrite_policy, write_new_policy, CorrectionTrust,
+    NewPolicy, PolicyAdditions, UseCase, SETUP_VERSION,
 };
 use trustedlicenses_core::detection::{categories_for, DistributionLicence};
 use trustedlicenses_core::index::{audit_package, format_audit, AuditOptions, Client};
@@ -64,6 +64,23 @@ pub trait Wizard {
         Ok(None)
     }
 
+    /// Offer the questions in `missed`, which guided setup gained after `prior` was set up,
+    /// keeping the rest of the policy as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`PromptError::Aborted`] when input ends mid-flow.
+    fn upgrade(
+        &mut self,
+        _io: &mut dyn Prompter,
+        _pyproject: &Path,
+        _detected: &[DistributionLicence],
+        _prior: &Policy,
+        _missed: &[SetupQuestion],
+    ) -> Result<Upgrade, PromptError> {
+        Ok(Upgrade::NotWritten)
+    }
+
     /// Offer to review failures and record decisions in `policy_path`. Returns whether the
     /// policy file changed.
     ///
@@ -103,6 +120,67 @@ impl Wizard for NoWizard {
     ) -> Result<bool, PromptError> {
         Ok(false)
     }
+}
+
+/// How an offer of newer setup questions ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Upgrade {
+    Written(PathBuf),
+    /// Turned down before any question was asked, or left unanswered.
+    Declined,
+    /// Answered, but the rewrite wasn't confirmed or failed.
+    NotWritten,
+}
+
+/// A group of setup questions, by the release that first asked it. When setup gains a
+/// question, add it here with the release it ships in, so a policy set up before then is
+/// offered just what it missed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupQuestion {
+    UseCase,
+    Pins,
+    Unlicensed,
+}
+
+impl SetupQuestion {
+    pub const ALL: [Self; 3] = [Self::UseCase, Self::Pins, Self::Unlicensed];
+
+    #[must_use]
+    pub fn since(self) -> &'static str {
+        match self {
+            Self::UseCase => "0.5.0",
+            Self::Pins | Self::Unlicensed => "0.6.0",
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::UseCase => "what you're building, which tailors the Copyleft guidance",
+            Self::Pins => "pinning a category to the licenses it allows in your environment today",
+            Self::Unlicensed => {
+                "packages with no license, including those from your own package index"
+            }
+        }
+    }
+}
+
+/// The questions setup gained since `prior` was set up that would ask something of
+/// `detected`: one with nothing to ask here, or already answered, isn't offered.
+#[must_use]
+pub fn missed_questions(prior: &Policy, detected: &[DistributionLicence]) -> Vec<SetupQuestion> {
+    let stamp = prior.setup_version.as_deref().and_then(release);
+    let seen = as_seen_by_setup(prior);
+    SetupQuestion::ALL
+        .into_iter()
+        .filter(|question| stamp.is_none_or(|stamp| release(question.since()) > Some(stamp)))
+        .filter(|question| match question {
+            SetupQuestion::UseCase => seen.use_case.is_none(),
+            SetupQuestion::Pins => {
+                !pin_offers(detected, &setup_allowed(&seen), Some(&seen)).is_empty()
+            }
+            SetupQuestion::Unlicensed => unlicensed_unanswered(detected, &seen),
+        })
+        .collect()
 }
 
 // (category, explanation, default answer): the vocabulary the docs and examples already
@@ -185,19 +263,20 @@ const PIN_BY_DEFAULT: [&str; 2] = ["Copyleft Limited", "Copyleft"];
 /// prior policy already pins keeps the licenses it's pinned to, so re-running changes nothing
 /// unless asked; one newly pinned takes those its packages use today. A category with no
 /// license in use and not pinned before isn't offered: pinning it would just disallow it.
-fn ask_pins(
-    io: &mut dyn Prompter,
+/// `(category, licenses it would pin to, pinned already)` for each category pinning is offered
+/// for: one in use, or one pinned already.
+fn pin_offers(
     detected: &[DistributionLicence],
     allowed: &[String],
     prior: Option<&Policy>,
-) -> Result<(Vec<String>, BTreeSet<String>), PromptError> {
+) -> Vec<(String, BTreeSet<String>, bool)> {
     // The prior policy's corrections and ignored packages decide what passes today, so they
     // decide what pinning would list.
     let policy = Policy {
         allowed_categories: allowed.iter().cloned().collect(),
         ..prior.cloned().unwrap_or_default()
     };
-    let offers: Vec<(&String, BTreeSet<String>, bool)> = allowed
+    allowed
         .iter()
         .map(|category| {
             let pinned_before =
@@ -216,10 +295,21 @@ fn ask_pins(
             } else {
                 pinnable_licenses(detected, &policy, &BTreeSet::from([category.clone()]))
             };
-            (category, licenses, pinned_before)
+            (category.clone(), licenses, pinned_before)
         })
         .filter(|(_, licenses, pinned_before)| *pinned_before || !licenses.is_empty())
-        .collect();
+        .collect()
+}
+
+/// `fresh`: the policy was never asked, so the defaults are a new setup's.
+fn ask_pins(
+    io: &mut dyn Prompter,
+    detected: &[DistributionLicence],
+    allowed: &[String],
+    prior: Option<&Policy>,
+    fresh: bool,
+) -> Result<(Vec<String>, BTreeSet<String>), PromptError> {
+    let offers = pin_offers(detected, allowed, prior);
     let mut pinned_categories = Vec::new();
     let mut pinned_licenses = BTreeSet::new();
     if offers.is_empty() {
@@ -247,25 +337,17 @@ fn ask_pins(
                 abbreviated(&licenses)
             ));
         }
-        let default = prior.map_or_else(
-            || PIN_BY_DEFAULT.contains(&category.as_str()),
-            |_| pinned_before,
-        );
+        let default = pinned_before || (fresh && PIN_BY_DEFAULT.contains(&category.as_str()));
         if io.confirm(&format!("Pin {category}?"), default)? {
-            pinned_categories.push(category.clone());
+            pinned_categories.push(category);
             pinned_licenses.extend(licenses);
         }
     }
     Ok((pinned_categories, pinned_licenses))
 }
 
-/// Offer to trust each non-PyPI index serving packages with no identifiable license, then ask
-/// about any package with no license that's left. Returns `(trusted indexes, allow-unlicensed)`.
-fn ask_unlicensed(
-    io: &mut dyn Prompter,
-    detected: &[DistributionLicence],
-    prior: Option<&Policy>,
-) -> Result<(Vec<String>, bool), PromptError> {
+/// Non-PyPI indexes serving packages with no identifiable license, with those packages.
+fn unlicensed_by_index(detected: &[DistributionLicence]) -> BTreeMap<&str, BTreeSet<String>> {
     let mut by_index: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for result in detected
         .iter()
@@ -278,6 +360,30 @@ fn ask_unlicensed(
                 .insert(result.name.clone());
         }
     }
+    by_index
+}
+
+/// Whether [`ask_unlicensed`] would ask `prior` anything it doesn't already answer.
+fn unlicensed_unanswered(detected: &[DistributionLicence], prior: &Policy) -> bool {
+    unlicensed_by_index(detected)
+        .keys()
+        .any(|index| !prior.trusted_indexes.contains(*index))
+        || (!prior.allow_unlicensed
+            && detected.iter().any(|result| {
+                result.is_unlicensed() && !trusted_by_index(result, &prior.trusted_indexes)
+            }))
+}
+
+/// Offer to trust each non-PyPI index serving packages with no identifiable license, then ask
+/// about any package with no license that's left. Returns `(trusted indexes, allow-unlicensed)`.
+/// `fresh` as for [`ask_pins`].
+fn ask_unlicensed(
+    io: &mut dyn Prompter,
+    detected: &[DistributionLicence],
+    prior: Option<&Policy>,
+    fresh: bool,
+) -> Result<(Vec<String>, bool), PromptError> {
+    let by_index = unlicensed_by_index(detected);
     let mut trusted: Vec<String> = Vec::new();
     for (index, names) in &by_index {
         io.echo(&format!(
@@ -299,9 +405,8 @@ fn ask_unlicensed(
             );
             io.echo("  passes those with no license, and still judges any that have one.");
         }
-        let default = prior.map_or(licensed == 0, |prior| {
-            prior.trusted_indexes.contains(*index)
-        });
+        let default = prior.is_some_and(|prior| prior.trusted_indexes.contains(*index))
+            || (fresh && licensed == 0);
         if io.confirm(
             &format!("Trust packages with no license from {index}?"),
             default,
@@ -353,6 +458,27 @@ fn as_seen_by_setup(prior: &Policy) -> Policy {
         }
     }
     seen
+}
+
+/// The categories `prior` allows, whole or pinned, in the order setup asks about them.
+fn setup_allowed(prior: &Policy) -> Vec<String> {
+    let all: BTreeSet<&String> = prior
+        .allowed_categories
+        .union(&prior.pinned_categories)
+        .collect();
+    let primary = PRIMARY_CATEGORIES
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|name| all.iter().any(|category| category.as_str() == *name));
+    let rest = all
+        .iter()
+        .map(|category| category.as_str())
+        .filter(|category| {
+            !PRIMARY_CATEGORIES
+                .iter()
+                .any(|(name, _, _)| name == category)
+        });
+    primary.chain(rest).map(str::to_owned).collect()
 }
 
 /// What a write came to, said to the user.
@@ -974,6 +1100,83 @@ fn ask_choice(
     }
 }
 
+/// What setup's questions came to, for [`rewrite_over`].
+struct Answers {
+    use_case: Option<UseCase>,
+    allowed: Vec<String>,
+    pinned_categories: Vec<String>,
+    pinned_licenses: BTreeSet<String>,
+    trusted_indexes: Vec<String>,
+    allow_unlicensed: bool,
+}
+
+/// Rewrite `prior`, as setup sees it, with `answers`. `ask_keep`: ask whether to keep the
+/// package-by-package decisions, rather than keeping them.
+fn rewrite_over(
+    io: &mut dyn Prompter,
+    pyproject: &Path,
+    prior: &Policy,
+    answers: Answers,
+    ask_keep: bool,
+) -> Result<Option<PathBuf>, PromptError> {
+    let Answers {
+        use_case,
+        allowed,
+        pinned_categories,
+        mut pinned_licenses,
+        trusted_indexes,
+        allow_unlicensed,
+    } = answers;
+    // allowed-licenses: a license goes only when a category it was pinned under is
+    // unpinned now; everything else listed stays as it was.
+    let unpinned: BTreeSet<&String> = prior
+        .pinned_categories
+        .iter()
+        .filter(|category| !pinned_categories.contains(category))
+        .collect();
+    let mut dropped = BTreeSet::new();
+    for license in &prior.allowed_licenses {
+        let released = categories_for([license.as_str()])
+            .iter()
+            .any(|category| unpinned.contains(category));
+        if released && !pinned_licenses.contains(license) {
+            dropped.insert(license.clone());
+        } else {
+            pinned_licenses.insert(license.clone());
+        }
+    }
+    if !dropped.is_empty() {
+        io.echo(&format!(
+            "\nNo longer listed in allowed-licenses, as your answers above decide them: {}.",
+            abbreviated(&dropped)
+        ));
+    }
+    let keep = !ask_keep || ask_keep_package_entries(io, prior)?;
+    let source = policy_source(pyproject);
+    if !io.confirm(
+        &format!("\nRewrite the policy in {}?", source.display()),
+        true,
+    )? {
+        return Ok(None);
+    }
+    let written = rewrite_policy(
+        &source,
+        &NewPolicy {
+            allowed_categories: &allowed,
+            pinned_categories: &pinned_categories,
+            pinned_licenses: &pinned_licenses,
+            allow_unlicensed,
+            trusted_indexes: &trusted_indexes,
+            ignored_packages: &[],
+            use_case,
+            setup_version: Some(SETUP_VERSION),
+        },
+        keep,
+    )
+    .map(|()| source);
+    Ok(report_written(io, written))
+}
+
 /// The production wizard.
 #[derive(Default)]
 pub struct InteractiveWizard {
@@ -1121,8 +1324,10 @@ impl InteractiveWizard {
             &format!("\nAllowed categories: {}", allowed.join(", ")),
             Style::bold(Color::Green),
         );
-        let (pinned_categories, mut pinned_licenses) = ask_pins(io, detected, &allowed, prior)?;
-        let (trusted_indexes, allow_unlicensed) = ask_unlicensed(io, detected, prior)?;
+        let (pinned_categories, pinned_licenses) =
+            ask_pins(io, detected, &allowed, prior, prior.is_none())?;
+        let (trusted_indexes, allow_unlicensed) =
+            ask_unlicensed(io, detected, prior, prior.is_none())?;
 
         let Some(prior) = prior else {
             let standalone = if pyproject.is_file() {
@@ -1153,59 +1358,78 @@ impl InteractiveWizard {
                     trusted_indexes: &trusted_indexes,
                     ignored_packages: &[],
                     use_case,
+                    setup_version: Some(SETUP_VERSION),
                 },
                 standalone,
             );
             return Ok(report_written(io, written));
         };
+        let answers = Answers {
+            use_case,
+            allowed,
+            pinned_categories,
+            pinned_licenses,
+            trusted_indexes,
+            allow_unlicensed,
+        };
+        rewrite_over(io, pyproject, prior, answers, true)
+    }
 
-        // allowed-licenses: a license goes only when a category it was pinned under is
-        // unpinned now; everything else listed stays as it was.
-        let unpinned: BTreeSet<&String> = prior
-            .pinned_categories
-            .iter()
-            .filter(|category| !pinned_categories.contains(category))
-            .collect();
-        let mut dropped = BTreeSet::new();
-        for license in &prior.allowed_licenses {
-            let released = categories_for([license.as_str()])
-                .iter()
-                .any(|category| unpinned.contains(category));
-            if released && !pinned_licenses.contains(license) {
-                dropped.insert(license.clone());
-            } else {
-                pinned_licenses.insert(license.clone());
-            }
+    fn upgrade_flow(
+        io: &mut dyn Prompter,
+        pyproject: &Path,
+        detected: &[DistributionLicence],
+        prior: &Policy,
+        missed: &[SetupQuestion],
+    ) -> Result<Upgrade, PromptError> {
+        let seen = as_seen_by_setup(prior);
+        io.echo(&format!(
+            "\nGuided setup has asked more since {} was set up:",
+            policy_source(pyproject).display()
+        ));
+        for question in missed {
+            io.echo(&format!("  - {}", question.describe()));
         }
-        if !dropped.is_empty() {
-            io.echo(&format!(
-                "\nNo longer listed in allowed-licenses, as your answers above decide them: {}.",
-                abbreviated(&dropped)
-            ));
-        }
-        let keep = ask_keep_package_entries(io, prior)?;
-        let source = policy_source(pyproject);
         if !io.confirm(
-            &format!("\nRewrite the policy in {}?", source.display()),
+            "Answer these now? The rest of the policy stays as it is",
             true,
         )? {
-            return Ok(None);
+            return Ok(Upgrade::Declined);
         }
-        let written = rewrite_policy(
-            &source,
-            &NewPolicy {
-                allowed_categories: &allowed,
-                pinned_categories: &pinned_categories,
-                pinned_licenses: &pinned_licenses,
-                allow_unlicensed,
-                trusted_indexes: &trusted_indexes,
-                ignored_packages: &[],
-                use_case,
-            },
-            keep,
-        )
-        .map(|()| source);
-        Ok(report_written(io, written))
+        let asks = |question| missed.contains(&question);
+        let use_case = if asks(SetupQuestion::UseCase) {
+            io.echo("");
+            ask_use_case(io, seen.use_case, true)?
+        } else {
+            seen.use_case
+        };
+        let allowed = setup_allowed(&seen);
+        let (pinned_categories, pinned_licenses) = if asks(SetupQuestion::Pins) {
+            ask_pins(io, detected, &allowed, Some(&seen), true)?
+        } else {
+            (
+                seen.pinned_categories.iter().cloned().collect(),
+                BTreeSet::new(),
+            )
+        };
+        let (trusted_indexes, allow_unlicensed) = if asks(SetupQuestion::Unlicensed) {
+            ask_unlicensed(io, detected, Some(&seen), true)?
+        } else {
+            (
+                seen.trusted_indexes.iter().cloned().collect(),
+                seen.allow_unlicensed,
+            )
+        };
+        let answers = Answers {
+            use_case,
+            allowed,
+            pinned_categories,
+            pinned_licenses,
+            trusted_indexes,
+            allow_unlicensed,
+        };
+        Ok(rewrite_over(io, pyproject, &seen, answers, false)?
+            .map_or(Upgrade::NotWritten, Upgrade::Written))
     }
 
     fn review_flow(
@@ -1294,6 +1518,27 @@ impl Wizard for InteractiveWizard {
             Err(PromptError::Timeout) => {
                 timeout_notice(io, "aborting setup", "Nothing has been written.");
                 Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    fn upgrade(
+        &mut self,
+        io: &mut dyn Prompter,
+        pyproject: &Path,
+        detected: &[DistributionLicence],
+        prior: &Policy,
+        missed: &[SetupQuestion],
+    ) -> Result<Upgrade, PromptError> {
+        match Self::upgrade_flow(io, pyproject, detected, prior, missed) {
+            Err(PromptError::Timeout) => {
+                timeout_notice(
+                    io,
+                    "carrying on with the check",
+                    "Nothing has been written.",
+                );
+                Ok(Upgrade::Declined)
             }
             other => other,
         }

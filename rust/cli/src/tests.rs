@@ -155,6 +155,8 @@ fn write_dist(site: &Path, name: &str, declared: Option<&str>, license_text: Opt
 struct ScriptedWizard {
     setup_policy: Option<String>,
     ignore_on_review: Option<String>,
+    /// Accepting the missed setup questions writes this policy in place of the old one.
+    upgraded_policy: Option<String>,
     calls: Arc<Mutex<Vec<&'static str>>>,
 }
 
@@ -172,6 +174,23 @@ impl Wizard for ScriptedWizard {
         let existing = fs::read_to_string(pyproject).unwrap_or_default();
         fs::write(pyproject, format!("{existing}{body}")).expect("write");
         Ok(Some(pyproject.to_path_buf()))
+    }
+
+    fn upgrade(
+        &mut self,
+        _io: &mut dyn Prompter,
+        pyproject: &Path,
+        _detected: &[DistributionLicence],
+        _prior: &Policy,
+        missed: &[SetupQuestion],
+    ) -> Result<Upgrade, PromptError> {
+        assert!(!missed.is_empty());
+        self.calls.lock().expect("lock").push("upgrade");
+        let Some(body) = self.upgraded_policy.clone() else {
+            return Ok(Upgrade::Declined);
+        };
+        fs::write(pyproject, body).expect("write");
+        Ok(Upgrade::Written(pyproject.to_path_buf()))
     }
 
     fn review_failures(
@@ -494,6 +513,125 @@ fn keeps_the_failing_exit_code_when_the_review_is_declined() {
     assert!(!fs::read_to_string(&pyproject)
         .expect("read")
         .contains("catboost"));
+}
+
+#[test]
+fn offers_the_setup_questions_a_policy_missed_once_per_machine() {
+    let shared = tempdir().expect("tempdir");
+    let cache = shared.path().join("cache");
+    let policy = shared.path().join("pyproject.toml");
+    fs::write(&policy, PERMISSIVE).expect("write");
+    let calls_on = |h: &Harness| Arc::clone(&h.wizard.calls);
+    for (attempt, expected) in [(1, vec!["upgrade"]), (2, vec![])] {
+        let mut h = Harness::new();
+        h.tty = true;
+        h.cache = Some(cache.clone());
+        let calls = calls_on(&h);
+        let venv = h.venv(&[("a", Some("MIT"), None)]);
+        let r = h.run(&["--pyproject", &s(&policy), "--venv", &s(&venv)]);
+        assert_eq!(r.code, 0, "{}", r.out);
+        assert_eq!(*calls.lock().expect("lock"), expected, "attempt {attempt}");
+        if attempt == 1 {
+            assert!(
+                r.out.contains("Not offered again on this machine"),
+                "{}",
+                r.out
+            );
+            assert!(
+                r.out.contains("`trustedlicenses setup` asks them"),
+                "{}",
+                r.out
+            );
+        }
+        assert!(r.out.contains("All 1 packages passed."), "{}", r.out);
+    }
+    assert_eq!(fs::read_to_string(&policy).expect("read"), PERMISSIVE);
+}
+
+#[test]
+fn a_decline_under_no_cache_is_not_remembered() {
+    let shared = tempdir().expect("tempdir");
+    let cache = shared.path().join("cache");
+    let policy = shared.path().join("pyproject.toml");
+    fs::write(&policy, PERMISSIVE).expect("write");
+    for _ in 0..2 {
+        let mut h = Harness::new();
+        h.tty = true;
+        h.cache = Some(cache.clone());
+        let calls = Arc::clone(&h.wizard.calls);
+        let venv = h.venv(&[("a", Some("MIT"), None)]);
+        let r = h.run(&[
+            "--pyproject",
+            &s(&policy),
+            "--venv",
+            &s(&venv),
+            "--no-cache",
+        ]);
+        assert_eq!(*calls.lock().expect("lock"), ["upgrade"]);
+        assert!(!r.out.contains("Not offered again"), "{}", r.out);
+    }
+}
+
+#[test]
+fn never_offers_missed_setup_questions_without_a_terminal_under_quiet_or_in_ci() {
+    for (tty, quiet, ci) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut h = Harness::new();
+        h.tty = tty;
+        if ci {
+            h.env.insert("CI".to_owned(), "true".to_owned());
+        }
+        let calls = Arc::clone(&h.wizard.calls);
+        let pyproject = h.pyproject(PERMISSIVE);
+        let venv = h.venv(&[("a", Some("MIT"), None)]);
+        let mut args = vec!["--pyproject", &s(&pyproject), "--venv", &s(&venv)]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if quiet {
+            args.push("--quiet".to_owned());
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let r = h.run(&args);
+        assert_eq!(r.code, 0, "{}", r.out);
+        assert!(calls.lock().expect("lock").is_empty(), "{tty} {quiet} {ci}");
+    }
+}
+
+#[test]
+fn a_policy_set_up_by_this_release_is_not_offered_anything() {
+    let mut h = Harness::new();
+    h.tty = true;
+    let calls = Arc::clone(&h.wizard.calls);
+    let pyproject = h.pyproject(&format!(
+        "{PERMISSIVE}setup-version = \"{}\"\n",
+        trustedlicenses_core::config::SETUP_VERSION
+    ));
+    let venv = h.venv(&[("a", Some("MIT"), None)]);
+    let r = h.run(&["--pyproject", &s(&pyproject), "--venv", &s(&venv)]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(calls.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn answering_the_missed_questions_checks_against_the_rewritten_policy() {
+    let mut h = Harness::new();
+    h.tty = true;
+    h.wizard.upgraded_policy = Some(format!(
+        "[tool.trustedlicenses]\nallowed-categories = [\"Permissive\", \"Copyleft\"]\n\
+         setup-version = \"{}\"\n",
+        trustedlicenses_core::config::SETUP_VERSION
+    ));
+    let calls = Arc::clone(&h.wizard.calls);
+    let pyproject = h.pyproject(PERMISSIVE);
+    let venv = h.venv(&[("a", Some("MIT"), None), ("g", Some("GPL-3.0-only"), None)]);
+    let r = h.run(&["--pyproject", &s(&pyproject), "--venv", &s(&venv)]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.out.contains("All 2 packages passed."), "{}", r.out);
+    assert_eq!(*calls.lock().expect("lock"), ["upgrade"]);
 }
 
 #[test]
