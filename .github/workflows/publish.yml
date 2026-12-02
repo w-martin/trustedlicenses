@@ -285,8 +285,9 @@ jobs:
       - name: Install published package
         run: |
           VERSION="${GITHUB_REF#refs/tags/v}"
+          # pip caches PyPI's index for its max-age=600, so a stale first response would otherwise outlive every retry.
           for i in {1..20}; do
-            pip install trustedlicenses==${VERSION} && break
+            pip install --no-cache-dir trustedlicenses==${VERSION} && break
             if [ "$i" -eq 20 ]; then
               echo "Error: trustedlicenses==${VERSION} not available on PyPI after 20 attempts (10 minutes)"
               exit 1
